@@ -1,0 +1,805 @@
+// Copyright 2026 Benjamin Touchard (Kolapsis)
+//
+// Licensed under the GNU Affero General Public License v3.0 (AGPL-3.0)
+// or a commercial license. You may not use this file except in compliance
+// with one of these licenses.
+//
+// AGPL-3.0: https://www.gnu.org/licenses/agpl-3.0.html
+// Commercial: See COMMERCIAL-LICENSE.md
+//
+// Source: https://github.com/kolapsis/maintenant
+
+package alert
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"strconv"
+	"sync"
+	"time"
+
+	"github.com/kolapsis/maintenant/internal/event"
+)
+
+const engineChannelBuffer = 256
+
+// activeAlertKey uniquely identifies an active alert for dedup and recovery linking.
+type activeAlertKey struct {
+	Source     string
+	AlertType  string
+	EntityType string
+	EntityID   int64
+}
+
+// SSEBroadcaster is the interface for broadcasting SSE events.
+type SSEBroadcaster interface {
+	Broadcast(eventType string, data interface{})
+}
+
+// EngineDeps holds all dependencies for the alert Engine.
+type EngineDeps struct {
+	AlertStore   AlertStore   // required
+	ChannelStore ChannelStore // required
+	SilenceStore SilenceStore // required
+	Logger       *slog.Logger // required
+	Notifier     *Notifier      // optional — nil-safe
+	Broadcaster  SSEBroadcaster // optional — nil-safe
+}
+
+// Engine consumes alert events from monitoring services, persists them,
+// evaluates silence rules, dispatches notifications, and broadcasts via SSE.
+type Engine struct {
+	eventCh      chan Event
+	alertStore   AlertStore
+	channelStore ChannelStore
+	silenceStore SilenceStore
+	notifier     *Notifier
+	broadcaster  SSEBroadcaster
+	logger       *slog.Logger
+
+	// Extension points (Pro injects real implementations; CE uses no-ops)
+	escalator    Escalator
+	entityRouter EntityRouter
+	suppressor   MaintenanceSuppressor
+
+	// In-memory active alert map for recovery linking and dedup
+	activeAlerts map[activeAlertKey]*Alert
+	mu           sync.RWMutex
+}
+
+// NewEngine creates a new alert engine.
+func NewEngine(d EngineDeps) *Engine {
+	if d.AlertStore == nil {
+		panic("alert.NewEngine: AlertStore is required")
+	}
+	if d.ChannelStore == nil {
+		panic("alert.NewEngine: ChannelStore is required")
+	}
+	if d.SilenceStore == nil {
+		panic("alert.NewEngine: SilenceStore is required")
+	}
+	if d.Logger == nil {
+		panic("alert.NewEngine: Logger is required")
+	}
+	return &Engine{
+		eventCh:      make(chan Event, engineChannelBuffer),
+		alertStore:   d.AlertStore,
+		channelStore: d.ChannelStore,
+		silenceStore: d.SilenceStore,
+		notifier:     d.Notifier,
+		broadcaster:  d.Broadcaster,
+		logger:       d.Logger,
+		escalator:    noopEscalator{},
+		entityRouter: noopEntityRouter{},
+		suppressor:   noopSuppressor{},
+		activeAlerts: make(map[activeAlertKey]*Alert),
+	}
+}
+
+// SetEscalator sets the escalation extension.
+func (e *Engine) SetEscalator(esc Escalator) {
+	e.escalator = esc
+}
+
+// SetEntityRouter sets the entity routing extension.
+func (e *Engine) SetEntityRouter(r EntityRouter) {
+	e.entityRouter = r
+}
+
+// SetMaintenanceSuppressor sets the maintenance suppression extension.
+func (e *Engine) SetMaintenanceSuppressor(s MaintenanceSuppressor) {
+	e.suppressor = s
+}
+
+// noopEscalator is the Engine-internal no-op default.
+type noopEscalator struct{}
+
+func (noopEscalator) Evaluate(_ context.Context, _ string, _ time.Duration) (*EscalationAction, error) {
+	return nil, nil
+}
+
+// noopEntityRouter is the Engine-internal no-op default.
+type noopEntityRouter struct{}
+
+func (noopEntityRouter) Route(_ context.Context, _ string, _ string, _ string) ([]string, error) {
+	return nil, nil
+}
+
+// noopSuppressor is the Engine-internal no-op default.
+type noopSuppressor struct{}
+
+func (noopSuppressor) IsSuppressed(_ context.Context, _ string, _ string, _ string) (bool, error) {
+	return false, nil
+}
+
+// SetNotifier sets the webhook notifier for dispatching notifications.
+func (e *Engine) SetNotifier(n *Notifier) {
+	e.notifier = n
+}
+
+// SetBroadcaster sets the SSE broadcaster.
+func (e *Engine) SetBroadcaster(b SSEBroadcaster) {
+	e.broadcaster = b
+}
+
+// EventChannel returns the channel for sending alert events to the engine.
+func (e *Engine) EventChannel() chan<- Event {
+	return e.eventCh
+}
+
+const defaultEscalationInterval = 60 * time.Second
+
+// Start begins the engine's event processing loop. Call this in a goroutine.
+func (e *Engine) Start(ctx context.Context) {
+	// Reload active alerts from DB on startup
+	if err := e.reloadActiveAlerts(ctx); err != nil {
+		e.logger.Error("alert engine: failed to reload active alerts", "error", err)
+	}
+
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case evt, ok := <-e.eventCh:
+				if !ok {
+					return
+				}
+				e.processEvent(ctx, evt)
+			}
+		}
+	}()
+
+	// Start escalation evaluator only when a real Escalator is injected
+	if _, isNoop := e.escalator.(noopEscalator); !isNoop {
+		go e.runEscalationEvaluator(ctx)
+	}
+}
+
+func (e *Engine) runEscalationEvaluator(ctx context.Context) {
+	ticker := time.NewTicker(defaultEscalationInterval)
+	defer ticker.Stop()
+
+	e.logger.Info("alert engine: escalation evaluator started", "interval", defaultEscalationInterval)
+
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			e.evaluateEscalations(ctx)
+		}
+	}
+}
+
+func (e *Engine) evaluateEscalations(ctx context.Context) {
+	alerts, err := e.alertStore.ListUnacknowledgedActiveAlerts(ctx)
+	if err != nil {
+		e.logger.Error("alert engine: list unacked alerts for escalation", "error", err)
+		return
+	}
+
+	now := time.Now()
+	for _, a := range alerts {
+		elapsed := now.Sub(a.FiredAt)
+		action, evalErr := e.escalator.Evaluate(ctx, strconv.FormatInt(a.ID, 10), elapsed)
+		if evalErr != nil {
+			e.logger.Error("alert engine: escalator evaluate error",
+				"error", evalErr, "alert_id", a.ID)
+			continue
+		}
+		if action == nil {
+			continue
+		}
+
+		// Dispatch escalation notification
+		chID, parseErr := strconv.ParseInt(action.ChannelID, 10, 64)
+		if parseErr != nil {
+			e.logger.Error("alert engine: invalid escalation channel ID",
+				"channel_id", action.ChannelID, "alert_id", a.ID)
+			continue
+		}
+
+		ch, chErr := e.channelStore.GetChannel(ctx, chID)
+		if chErr != nil || ch == nil {
+			e.logger.Error("alert engine: get escalation channel",
+				"error", chErr, "channel_id", chID, "alert_id", a.ID)
+			continue
+		}
+
+		e.enqueueDelivery(ctx, ch, a)
+
+		// Mark as escalated to prevent re-escalation
+		if setErr := e.alertStore.SetEscalatedAt(ctx, a.ID, now); setErr != nil {
+			e.logger.Error("alert engine: set escalated_at",
+				"error", setErr, "alert_id", a.ID)
+		}
+
+		e.logger.Info("alert escalated by policy",
+			"alert_id", a.ID,
+			"entity", a.EntityName,
+			"channel_id", chID,
+			"elapsed", elapsed,
+		)
+	}
+}
+
+func (e *Engine) reloadActiveAlerts(ctx context.Context) error {
+	active, err := e.alertStore.ListActiveAlerts(ctx)
+	if err != nil {
+		return err
+	}
+
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	for _, a := range active {
+		key := activeAlertKey{
+			Source:     a.Source,
+			AlertType:  a.AlertType,
+			EntityType: a.EntityType,
+			EntityID:   a.EntityID,
+		}
+		e.activeAlerts[key] = a
+	}
+
+	e.logger.Info("alert engine: reloaded active alerts", "count", len(active))
+	return nil
+}
+
+func (e *Engine) processEvent(ctx context.Context, evt Event) {
+	if evt.IsRecover {
+		e.processRecovery(ctx, evt)
+		return
+	}
+
+	key := activeAlertKey{
+		Source:     evt.Source,
+		AlertType:  evt.AlertType,
+		EntityType: evt.EntityType,
+		EntityID:   evt.EntityID,
+	}
+
+	// Dedup: skip if there's already an active alert for this key,
+	// unless the new event has a higher severity (escalation).
+	e.mu.RLock()
+	existing, exists := e.activeAlerts[key]
+	e.mu.RUnlock()
+
+	if exists {
+		if severityRank(evt.Severity) > severityRank(existing.Severity) {
+			e.escalateAlert(ctx, existing, evt)
+		} else {
+			e.logger.Debug("alert: dedup, skipping duplicate",
+				"source", evt.Source,
+				"alert_type", evt.AlertType,
+				"entity_type", evt.EntityType,
+				"entity_id", evt.EntityID,
+			)
+		}
+		return
+	}
+
+	// Serialize details to JSON
+	detailsJSON := "{}"
+	if evt.Details != nil {
+		if b, err := json.Marshal(evt.Details); err == nil {
+			detailsJSON = string(b)
+		}
+	}
+
+	a := &Alert{
+		Source:     evt.Source,
+		AlertType:  evt.AlertType,
+		Severity:   evt.Severity,
+		Status:     StatusActive,
+		Message:    evt.Message,
+		EntityType: evt.EntityType,
+		EntityID:   evt.EntityID,
+		EntityName: evt.EntityName,
+		Details:    detailsJSON,
+		FiredAt:    evt.Timestamp,
+	}
+
+	// Check silence rules before persisting
+	silenced := e.checkSilenceRules(ctx, evt)
+	if silenced {
+		a.Status = StatusSilenced
+		e.logger.Debug("alert: silenced by rule",
+			"alert_id", a.ID,
+			"source", evt.Source,
+			"entity_name", evt.EntityName,
+			"alert_type", evt.AlertType,
+		)
+	}
+
+	// Persist the alert
+	id, err := e.alertStore.InsertAlert(ctx, a)
+	if err != nil {
+		e.logger.Error("alert engine: persist alert", "error", err)
+		return
+	}
+	a.ID = id
+
+	// Track active alert (only if not silenced)
+	if !silenced {
+		e.mu.Lock()
+		e.activeAlerts[key] = a
+		e.mu.Unlock()
+	}
+
+	// SSE broadcast
+	e.broadcastAlert(a, silenced)
+
+	// Dispatch notifications (only if not silenced)
+	if !silenced && e.notifier != nil {
+		e.dispatchNotifications(ctx, a)
+	}
+}
+
+func (e *Engine) escalateAlert(ctx context.Context, existing *Alert, evt Event) {
+	oldSeverity := existing.Severity
+	existing.Severity = evt.Severity
+	existing.Message = evt.Message
+
+	if err := e.alertStore.UpdateAlertSeverity(ctx, existing.ID, evt.Severity, evt.Message); err != nil {
+		e.logger.Error("alert engine: escalate severity", "error", err, "alert_id", existing.ID)
+		return
+	}
+
+	e.mu.Lock()
+	key := activeAlertKey{
+		Source:     existing.Source,
+		AlertType:  existing.AlertType,
+		EntityType: existing.EntityType,
+		EntityID:   existing.EntityID,
+	}
+	e.activeAlerts[key] = existing
+	e.mu.Unlock()
+
+	e.logger.Warn("alert escalated",
+		"alert_id", existing.ID,
+		"entity", existing.EntityName,
+		"from", oldSeverity,
+		"to", evt.Severity,
+	)
+
+	// Broadcast the escalation and dispatch notifications at the new severity
+	e.broadcastAlert(existing, false)
+	if e.notifier != nil {
+		e.dispatchNotifications(ctx, existing)
+	}
+}
+
+// severityRank returns a numeric rank for severity comparison (higher = more severe).
+func severityRank(s string) int {
+	switch s {
+	case SeverityInfo:
+		return 0
+	case SeverityWarning:
+		return 1
+	case SeverityCritical:
+		return 2
+	default:
+		return -1
+	}
+}
+
+func (e *Engine) processRecovery(ctx context.Context, evt Event) {
+	key := activeAlertKey{
+		Source:     evt.Source,
+		AlertType:  evt.AlertType,
+		EntityType: evt.EntityType,
+		EntityID:   evt.EntityID,
+	}
+
+	// Find the active alert to resolve
+	e.mu.Lock()
+	activeAlert, exists := e.activeAlerts[key]
+	if exists {
+		delete(e.activeAlerts, key)
+	}
+	e.mu.Unlock()
+
+	if !exists {
+		e.logger.Debug("alert: recovery without active alert",
+			"source", evt.Source,
+			"alert_type", evt.AlertType,
+			"entity_type", evt.EntityType,
+			"entity_id", evt.EntityID,
+		)
+		return
+	}
+
+	// Create recovery alert record
+	detailsJSON := "{}"
+	if evt.Details != nil {
+		if b, err := json.Marshal(evt.Details); err == nil {
+			detailsJSON = string(b)
+		}
+	}
+
+	recoveryAlert := &Alert{
+		Source:     evt.Source,
+		AlertType:  evt.AlertType,
+		Severity:   evt.Severity,
+		Status:     StatusResolved,
+		Message:    evt.Message,
+		EntityType: evt.EntityType,
+		EntityID:   evt.EntityID,
+		EntityName: evt.EntityName,
+		Details:    detailsJSON,
+		FiredAt:    evt.Timestamp,
+	}
+
+	recoveryID, err := e.alertStore.InsertAlert(ctx, recoveryAlert)
+	if err != nil {
+		e.logger.Error("alert engine: persist recovery", "error", err)
+		return
+	}
+	recoveryAlert.ID = recoveryID
+
+	// Resolve the original alert
+	now := evt.Timestamp
+	if err := e.alertStore.UpdateAlertStatus(ctx, activeAlert.ID, StatusResolved, &now, &recoveryID); err != nil {
+		e.logger.Error("alert engine: resolve original alert", "error", err)
+	}
+
+	// Update the resolved alert fields for broadcasting
+	activeAlert.Status = StatusResolved
+	activeAlert.ResolvedAt = &now
+	activeAlert.ResolvedByID = &recoveryID
+
+	// SSE broadcast
+	e.broadcastResolved(activeAlert)
+
+	// Dispatch recovery notifications
+	if e.notifier != nil {
+		e.dispatchNotifications(ctx, activeAlert)
+	}
+}
+
+func (e *Engine) checkSilenceRules(ctx context.Context, evt Event) bool {
+	if e.silenceStore == nil {
+		return false
+	}
+
+	rules, err := e.silenceStore.GetActiveSilenceRules(ctx)
+	if err != nil {
+		e.logger.Error("alert engine: get silence rules", "error", err)
+		return false
+	}
+
+	for _, rule := range rules {
+		if matchesSilenceRule(rule, evt) {
+			e.logger.Debug("alert: silence rule matched",
+				"rule_id", rule.ID,
+				"source", evt.Source,
+				"entity_type", evt.EntityType,
+			)
+			return true
+		}
+	}
+
+	// Consult maintenance suppressor extension (Pro: calendar-based suppression)
+	suppressed, err := e.suppressor.IsSuppressed(ctx, evt.Source, evt.EntityType, fmt.Sprintf("%d", evt.EntityID))
+	if err != nil {
+		e.logger.Error("alert engine: maintenance suppressor error", "error", err)
+	} else if suppressed {
+		e.logger.Debug("alert: suppressed by maintenance window",
+			"source", evt.Source,
+			"entity_type", evt.EntityType,
+			"entity_id", evt.EntityID,
+		)
+		return true
+	}
+
+	return false
+}
+
+func matchesSilenceRule(rule *SilenceRule, evt Event) bool {
+	// Global silence (no filters)
+	if rule.EntityType == "" && rule.Source == "" && rule.EntityID == nil {
+		return true
+	}
+
+	// Source filter
+	if rule.Source != "" && rule.Source != evt.Source {
+		return false
+	}
+
+	// Entity type filter
+	if rule.EntityType != "" && rule.EntityType != evt.EntityType {
+		return false
+	}
+
+	// Entity ID filter
+	if rule.EntityID != nil && *rule.EntityID != evt.EntityID {
+		return false
+	}
+
+	return true
+}
+
+func (e *Engine) dispatchNotifications(ctx context.Context, a *Alert) {
+	if e.channelStore == nil || e.notifier == nil {
+		return
+	}
+
+	channels, err := e.channelStore.ListChannels(ctx)
+	if err != nil {
+		e.logger.Error("alert engine: list channels", "error", err)
+		return
+	}
+
+	// Collect channels matching standard routing rules
+	dispatched := make(map[int64]bool)
+	for _, ch := range channels {
+		if !ch.Enabled {
+			continue
+		}
+		if !matchesRoutingRules(ch, a) {
+			continue
+		}
+		dispatched[ch.ID] = true
+		e.enqueueDelivery(ctx, ch, a)
+	}
+
+	// Consult entity router extension for additional channels (Pro: per-entity routing)
+	extraIDs, err := e.entityRouter.Route(ctx, a.EntityType, fmt.Sprintf("%d", a.EntityID), a.Severity)
+	if err != nil {
+		e.logger.Error("alert engine: entity router error", "error", err)
+	}
+	for _, chIDStr := range extraIDs {
+		chID, parseErr := strconv.ParseInt(chIDStr, 10, 64)
+		if parseErr != nil {
+			e.logger.Error("alert engine: invalid entity-routed channel ID", "channel_id", chIDStr)
+			continue
+		}
+		if dispatched[chID] {
+			continue // dedup
+		}
+		ch, chErr := e.channelStore.GetChannel(ctx, chID)
+		if chErr != nil {
+			e.logger.Error("alert engine: get entity-routed channel", "error", chErr, "channel_id", chID)
+			continue
+		}
+		if ch == nil || !ch.Enabled {
+			continue
+		}
+		dispatched[chID] = true
+		e.enqueueDelivery(ctx, ch, a)
+	}
+}
+
+func (e *Engine) enqueueDelivery(ctx context.Context, ch *NotificationChannel, a *Alert) {
+	delivery := &NotificationDelivery{
+		AlertID:   a.ID,
+		ChannelID: ch.ID,
+		Status:    DeliveryPending,
+	}
+	deliveryID, err := e.channelStore.InsertDelivery(ctx, delivery)
+	if err != nil {
+		e.logger.Error("alert engine: create delivery", "error", err, "channel_id", ch.ID)
+		return
+	}
+	delivery.ID = deliveryID
+
+	e.logger.Debug("alert: dispatching notification",
+		"channel_id", ch.ID,
+		"channel_type", ch.Type,
+		"alert_id", a.ID,
+	)
+	e.notifier.Enqueue(NotificationJob{
+		Delivery: delivery,
+		Channel:  ch,
+		Alert:    a,
+	})
+}
+
+func matchesRoutingRules(ch *NotificationChannel, a *Alert) bool {
+	if len(ch.RoutingRules) == 0 {
+		// No rules = receive everything
+		return true
+	}
+
+	for _, rule := range ch.RoutingRules {
+		if matchesRule(rule, a) {
+			return true
+		}
+	}
+	return false
+}
+
+func matchesRule(rule RoutingRule, a *Alert) bool {
+	sourceMatch := rule.SourceFilter == "" || containsCSV(rule.SourceFilter, a.Source)
+	severityMatch := rule.SeverityFilter == "" || containsCSV(rule.SeverityFilter, a.Severity)
+	return sourceMatch && severityMatch
+}
+
+func containsCSV(csv, value string) bool {
+	for _, item := range splitCSV(csv) {
+		if item == value {
+			return true
+		}
+	}
+	return false
+}
+
+func splitCSV(s string) []string {
+	if s == "" {
+		return nil
+	}
+	var result []string
+	start := 0
+	for i := 0; i < len(s); i++ {
+		if s[i] == ',' {
+			item := trimSpace(s[start:i])
+			if item != "" {
+				result = append(result, item)
+			}
+			start = i + 1
+		}
+	}
+	item := trimSpace(s[start:])
+	if item != "" {
+		result = append(result, item)
+	}
+	return result
+}
+
+func trimSpace(s string) string {
+	start, end := 0, len(s)
+	for start < end && s[start] == ' ' {
+		start++
+	}
+	for end > start && s[end-1] == ' ' {
+		end--
+	}
+	return s[start:end]
+}
+
+func (e *Engine) broadcastAlert(a *Alert, silenced bool) {
+	if e.broadcaster == nil {
+		return
+	}
+
+	eventType := event.AlertFired
+	if silenced {
+		eventType = event.AlertSilenced
+	}
+
+	e.broadcaster.Broadcast(eventType, alertToMap(a))
+}
+
+func (e *Engine) broadcastResolved(a *Alert) {
+	if e.broadcaster == nil {
+		return
+	}
+	e.broadcaster.Broadcast(event.AlertResolved, alertToMap(a))
+}
+
+func alertToMap(a *Alert) map[string]interface{} {
+	m := map[string]interface{}{
+		"id":          a.ID,
+		"source":      a.Source,
+		"alert_type":  a.AlertType,
+		"severity":    a.Severity,
+		"status":      a.Status,
+		"message":     a.Message,
+		"entity_type": a.EntityType,
+		"entity_id":   a.EntityID,
+		"entity_name": a.EntityName,
+		"fired_at":    a.FiredAt.UTC().Format(time.RFC3339),
+		"created_at":  a.CreatedAt.UTC().Format(time.RFC3339),
+	}
+
+	if a.Details != "" && a.Details != "{}" {
+		var details map[string]interface{}
+		if err := json.Unmarshal([]byte(a.Details), &details); err == nil {
+			m["details"] = details
+		} else {
+			m["details"] = a.Details
+		}
+	}
+
+	if a.ResolvedByID != nil {
+		m["resolved_by_id"] = *a.ResolvedByID
+	}
+	if a.ResolvedAt != nil {
+		m["resolved_at"] = a.ResolvedAt.UTC().Format(time.RFC3339)
+	}
+	if a.AcknowledgedAt != nil {
+		m["acknowledged_at"] = a.AcknowledgedAt.UTC().Format(time.RFC3339)
+	}
+	if a.AcknowledgedBy != "" {
+		m["acknowledged_by"] = a.AcknowledgedBy
+	}
+	if a.EscalatedAt != nil {
+		m["escalated_at"] = a.EscalatedAt.UTC().Format(time.RFC3339)
+	}
+
+	return m
+}
+
+// ResolveByEntity resolves all active alerts for a given entity (e.g. when a
+// container is destroyed). This prevents stale alerts from accumulating when
+// containers are recreated with new internal IDs.
+func (e *Engine) ResolveByEntity(ctx context.Context, entityType string, entityID int64) {
+	now := time.Now()
+
+	e.mu.Lock()
+	var toResolve []*Alert
+	for key, a := range e.activeAlerts {
+		if key.EntityType == entityType && key.EntityID == entityID {
+			toResolve = append(toResolve, a)
+			delete(e.activeAlerts, key)
+		}
+	}
+	e.mu.Unlock()
+
+	for _, a := range toResolve {
+		if err := e.alertStore.UpdateAlertStatus(ctx, a.ID, StatusResolved, &now, nil); err != nil {
+			e.logger.Error("alert engine: resolve on entity removal", "error", err, "alert_id", a.ID)
+			continue
+		}
+		a.Status = StatusResolved
+		a.ResolvedAt = &now
+		e.broadcastResolved(a)
+		e.logger.Info("resolved alert for removed entity",
+			"alert_id", a.ID,
+			"entity_type", entityType,
+			"entity_id", entityID,
+		)
+	}
+}
+
+// AlertCount returns the number of active alerts (for monitoring).
+func (e *Engine) AlertCount() int {
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	return len(e.activeAlerts)
+}
+
+// sseBroadcasterAdapter adapts the SSEBroker to the SSEBroadcaster interface.
+type sseBroadcasterAdapter struct {
+	broadcast func(eventType string, data interface{})
+}
+
+func (a *sseBroadcasterAdapter) Broadcast(eventType string, data interface{}) {
+	a.broadcast(eventType, data)
+}
+
+// NewSSEBroadcasterFunc creates an SSEBroadcaster from a function.
+func NewSSEBroadcasterFunc(fn func(eventType string, data interface{})) SSEBroadcaster {
+	return &sseBroadcasterAdapter{broadcast: fn}
+}
+
+// Ensure AlertStoreImpl type assertion works (compile-time check will be in store package).
+var _ fmt.Stringer = (*activeAlertKey)(nil) // removed — not needed
+
+func (k activeAlertKey) String() string {
+	return fmt.Sprintf("%s/%s/%s/%d", k.Source, k.AlertType, k.EntityType, k.EntityID)
+}
